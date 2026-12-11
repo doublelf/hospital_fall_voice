@@ -1,0 +1,60 @@
+# Hailo-8 姿态推理镜像 (在 mefall v5 基础上叠加 HailoRT + PyHailoRT + pose.hef)
+#
+# 构建前置: 需要将 PyHailoRT wheel 放入 wheels/ 目录 (Hailo Developer Zone 下载,
+#           需选 aarch64 + Python 3.11: hailort-4.23.0-cp311-cp311-linux_aarch64.whl)
+#
+#   docker build -f Dockerfile.hailo -t mefall/detector:hailo .
+#
+# 构建上下文需包含:
+#   hailort-4.23.0-cp311-cp311-linux_aarch64.whl  (PyHailoRT python 绑定, 放在根目录或 wheels/)
+#   hailo_deps/hailort_4.23.0_arm64.deb           (HailoRT 运行时 + firmware)
+#   model_hailo/yolov8s_pose.hef                  (pose 模型)
+FROM mefall/detector:v5
+
+# 1) HailoRT 用户态运行时 + firmware
+#    容器内无 systemd, 直接解包 (dpkg -x 不跑 postinst) 提供 libhailort.so;
+#    firmware 由 HailoRT 通过驱动上传, 拷入 /lib/firmware/hailo。
+COPY hailo_deps/hailort_4.23.0_arm64.deb /tmp/hailort.deb
+COPY hailo_deps/hailo8_fw.4.23.0.bin /lib/firmware/hailo/hailo8_fw.4.23.0.bin
+RUN set -e; \
+    /usr/bin/dpkg -x /tmp/hailort.deb /tmp/hx; \
+    /bin/cp -a /tmp/hx/usr/lib/libhailort.so.4.23.0 /usr/lib/; \
+    /bin/cp -a /tmp/hx/usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgsthailo.so /usr/lib/aarch64-linux-gnu/gstreamer-1.0/ 2>/dev/null || true; \
+    /bin/cp -a /tmp/hx/usr/bin/hailortcli /usr/bin/ 2>/dev/null || true; \
+    /bin/ln -sf /usr/lib/libhailort.so.4.23.0 /usr/lib/libhailort.so; \
+    /bin/ln -sf /lib/firmware/hailo/hailo8_fw.4.23.0.bin /lib/firmware/hailo/hailo8_fw.bin; \
+    /sbin/ldconfig; \
+    rm -rf /tmp/hx /tmp/hailort.deb
+
+# 2) PyHailoRT python 绑定
+#    重要: hailo_platform 4.23 与 numpy>=2 存在 ABI 不兼容 ("Input buffer size 0"),
+#    必须 numpy<2。opencv 5.0 已验证在 numpy 1.26 下可用。
+COPY hailort-4.23.0-cp311-cp311-linux_aarch64.whl /tmp/hailort-4.23.0-cp311-cp311-linux_aarch64.whl
+ARG PIP_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN set -e; \
+    pip install --no-cache-dir -i "$PIP_INDEX" --timeout 120 "numpy<2"; \
+    pip install --no-cache-dir --no-deps /tmp/hailort-4.23.0-cp311-cp311-linux_aarch64.whl; \
+    pip install --no-cache-dir -i "$PIP_INDEX" --timeout 120 \
+        argcomplete contextlib2 future; \
+    rm -f /tmp/hailort-4.23.0-cp311-cp311-linux_aarch64.whl
+
+# 3) pose hef 模型
+COPY model_hailo/ /app/model_hailo/
+
+# 3.5) 覆盖为仓库最新业务代码 (基础镜像 v5 里是旧版, 需更新含 Hailo 后端)
+COPY py_utils/             /app/py_utils/
+COPY sender.py             /app/sender.py
+COPY stream_relay.py       /app/stream_relay.py
+COPY audio_recognizer.py   /app/audio_recognizer.py
+COPY call_client.py        /app/call_client.py
+COPY fall_detector.py      /app/fall_detector.py
+COPY hailo_infer.py        /app/hailo_infer.py
+
+# 4) 冒烟校验: import 全套 + 确认 numpy<2
+RUN python3 -c "import numpy, cv2, hailo_platform; \
+    print('[BUILD] numpy', numpy.__version__, 'cv2', cv2.__version__, \
+          'hailo', hailo_platform.__version__); \
+    assert numpy.__version__.split('.')[0] == '1', 'numpy 必须 <2'"
+
+# 说明: 运行时需 --device /dev/hailo0 (--privileged 已包含), 并加:
+#   --infer-backend hailo --hailo-hef /app/model_hailo/yolov8s_pose.hef

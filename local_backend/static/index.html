@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <title>mefall · 智能监护平台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1117'/%3E%3Ccircle cx='16' cy='16' r='7' fill='none' stroke='%233fb950' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='2.5' fill='%23f85149'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header id="top-nav">
+    <div class="nav-brand">mefall · 智能监护</div>
+    <nav class="nav-tabs">
+      <button data-page="inference" class="active">实时推理结果</button>
+      <button data-page="video">实时视频与通话</button>
+    </nav>
+    <div class="nav-status">
+      <span class="dot" id="ws-dot"></span>
+      <span id="ws-status">disconnected</span>
+      <span>loop=<b id="fps-loop">--</b></span>
+      <span>npu=<b id="fps-npu">--</b></span>
+      <span>alerts=<b id="alert-count">0</b></span>
+      <span>voice=<b id="voice-count">0</b></span>
+    </div>
+  </header>
+
+  <main>
+    <!-- ================= 页面 1: 实时推理结果 ================= -->
+    <section class="page" data-page="inference">
+      <div id="voice-banner" class="voice-banner hidden">
+        <span class="banner-icon">!!</span>
+        <span id="voice-banner-text">VOICE ALERT</span>
+        <button onclick="dismissVoiceBanner()">×</button>
+      </div>
+
+      <!-- 主告警区: 顶部双列, 永远可见 -->
+      <div class="alert-hero">
+        <div class="hero-col hero-fall">
+          <h2>跌倒告警 <span class="hero-badge" id="hero-fall-count">0</span></h2>
+          <div id="hero-fall-list" class="hero-list">
+            <div class="hero-empty">(暂无跌倒告警)</div>
+          </div>
+        </div>
+        <div class="hero-col hero-voice">
+          <h2>语音识别告警 <span class="hero-badge" id="hero-voice-count">0</span></h2>
+          <div id="hero-voice-list" class="hero-list">
+            <div class="hero-empty">(暂无语音告警)</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 常规操作区: 永远可见 -->
+      <div class="inline-row">
+        <section class="card" id="tracks-card">
+          <h2>Active Tracks</h2>
+          <div id="tracks-list"><em>(empty)</em></div>
+        </section>
+        <section class="card" id="config-card">
+          <h2>Threshold Config <small>(edge polls every ≤5s)</small></h2>
+          <div id="config-fields"></div>
+          <div class="config-actions">
+            <button id="config-apply">Apply</button>
+            <button id="config-reset">Reset</button>
+            <span id="config-status" class="status-tag">--</span>
+            <span class="muted">last: <span id="config-mtime">--</span></span>
+          </div>
+        </section>
+      </div>
+
+      <!-- 折叠区: 数据分析详情, 默认收起 -->
+      <div class="collapse-group">
+        <button class="collapse-head" data-target="persons-card">
+          ▸ 人员跌倒详情 <span class="muted">(按 person_id 分类)</span>
+        </button>
+        <section class="card collapse-body" id="persons-card" hidden>
+          <nav id="persons-nav" class="persons-nav"></nav>
+          <div id="persons-list"></div>
+        </section>
+
+        <button class="collapse-head" data-target="alerts-card">
+          ▸ 全部跌倒事件流 <span class="muted">(最新在前, 最多 200 条)</span>
+        </button>
+        <section class="card collapse-body" id="alerts-card" hidden>
+          <div id="alerts-list"></div>
+        </section>
+
+        <button class="collapse-head" data-target="voice-card">
+          ▸ 语音告警历史 <span class="muted">(全部记录 + 音频回放)</span>
+        </button>
+        <section class="card collapse-body" id="voice-card" hidden>
+          <div id="voice-list"></div>
+        </section>
+
+        <button class="collapse-head" data-target="frames-card">
+          ▸ 帧级推理日志 <span class="muted">(最新 100 帧)</span>
+        </button>
+        <section class="card collapse-body" id="frames-card" hidden>
+          <div id="frames-list"></div>
+        </section>
+
+        <button class="collapse-head" data-target="chart-card">
+          ▸ 告警趋势分析 <span class="muted">(Chart.js 时间轴)</span>
+        </button>
+        <section class="card collapse-body" id="chart-card" hidden>
+          <canvas id="alert-chart" height="120"></canvas>
+        </section>
+      </div>
+
+      <footer class="page-foot">
+        <span>active_tracks=<b id="active-tracks">0</b></span>
+        <span>events=<b id="event-count">0</b></span>
+        <span>persons=<b id="person-count">0</b></span>
+        <span>reid=<b id="reid-matches">0</b></span>
+        <span>lyings=<b id="lying-count">0</b></span>
+        <span>last_frame=<b id="last-frame">--</b></span>
+      </footer>
+    </section>
+
+    <!-- ================= 页面 2: 实时视频与通话 ================= -->
+    <section class="page" data-page="video" hidden>
+      <div class="video-layout">
+        <div class="video-main">
+          <section class="card video-card">
+            <h2>实时视频流 <small>(原始画面 · 无 AI 标注)</small>
+              <span class="video-controls">
+                <button id="video-connect">连接</button>
+                <button id="video-disconnect" disabled>断开</button>
+                <span id="video-status">未连接</span>
+              </span>
+            </h2>
+            <canvas id="live-video" width="1280" height="720"></canvas>
+          </section>
+        </div>
+
+        <aside class="call-panel">
+          <h3>语音通话 <span class="tag" id="call-state">未连接</span></h3>
+
+          <div class="call-edge-row">
+            <span class="dot" id="edge-dot"></span>
+            <span id="edge-status">端侧离线</span>
+            <span class="voice-state" id="call-voice-state">端侧静音</span>
+          </div>
+
+          <div id="call-secure-hint" class="call-hint hidden"></div>
+
+          <div class="call-status">
+            <div class="mic-icon">&#9673;</div>
+            <p id="call-status-text">点击下方"开始通话"建立与端侧的双向语音</p>
+            <p class="muted">PCM 16kHz · 单声道 · 全双工</p>
+          </div>
+
+          <div class="call-controls">
+            <button id="call-connect">开始通话</button>
+            <button id="call-mic" disabled>麦克风: 开</button>
+            <button id="call-speaker" disabled>扬声器: 开</button>
+            <button id="call-hangup" disabled>挂断</button>
+          </div>
+
+          <div class="call-volume" id="call-level">
+            <div class="bar"></div><div class="bar"></div>
+            <div class="bar"></div><div class="bar"></div>
+            <div class="bar"></div><div class="bar"></div>
+            <div class="bar"></div><div class="bar"></div>
+          </div>
+          <div class="call-meter-label">麦克风电平</div>
+
+          <div class="call-log">
+            <h4>通话记录 <span class="muted" id="call-rx-kb">0.0</span> KB 接收</h4>
+            <div id="call-log-list" class="call-log-list">
+              <div class="muted">(暂无记录)</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <div id="modal" class="modal hidden">
+    <span class="modal-close" onclick="closeModal()">&times;</span>
+    <img id="modal-img" alt="frame">
+    <div id="modal-caption"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+  <script src="/static/call.js"></script>
+</body>
+</html>
